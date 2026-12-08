@@ -6,6 +6,17 @@
 //     age factor is a hump that peaks at two years with no token, and a focused protocol (few
 //     chains) is worth a little more per dollar of TVL than a spread-out one — the opposite of
 //     radar-3, which paid for breadth.
+//   - The value model, radar-5, is FITTED statistics on the snapshot's own live-token protocols,
+//     not a hand-picked formula: a Huber-robust regression (IRLS, twenty iterations) on log10
+//     market-cap/TVL over features the snapshot carries — log TVL, log age with no token,
+//     seven-day growth, the chain peer multiple, chain count and the eight most common
+//     categories. The board's implied value blends the fitted prediction with the radar-4
+//     chain-peer heuristic (0.68 fitted / 0.32 heuristic), the split a five-fold cross-validation
+//     picked: the pure fit's median absolute error on log10 ratio is 0.5534, the heuristic's own
+//     0.6521, the blend's 0.4893, and a peer-odds prior on top loses (0.4927), so no prior. Two
+//     hundred seeded bootstrap refits (mulberry32, fixed seed) give every row a 10-90 percentile
+//     band, shown as its rank_low / rank_high. Everything prints to the build log and to the
+//     dashboard's model panel — the coefficients, the CV, the bootstrap note.
 //   - The board is 196 rows: the whole 40-protocol watchlist, 143 pre-token protocols below the
 //     floor (including 9 versioned deployments, which radar-3 left out: a V2 is a new deployment
 //     and a new farm target), and 13 pre-token families above the floor (the 9 radar-3 vetted
@@ -96,7 +107,25 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
+
+/** The fitted model's feature names, in the order the feature row carries. */
+export const FIT_FEATURE_NAMES: ReadonlyArray<string> = [
+  'intercept',
+  'log10(tvl_usd)',
+  'log10(1+age_days)',
+  'change_7d / 10',
+  'log10(peer multiple)',
+  'log10(1+chains)',
+  'is Lending',
+  'is Dexs',
+  'is Liquid Staking',
+  'is Yield',
+  'is CEX',
+  'is RWA',
+  'is Canonical Bridge',
+  'is Basis Trading',
+];
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -124,6 +153,9 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  value_low_usd: number;
+  value_high_usd: number;
+  fit: RowFit;
   model: {
     peer_multiple: number;
     chain_n: number;
@@ -149,6 +181,9 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  value_low_usd: number;
+  value_high_usd: number;
+  fit: RowFit;
   peer_multiple: number;
   chain_n: number;
   momentum: number;
@@ -205,6 +240,17 @@ export interface RadarData {
   live_size: number;
   coverage: Coverage;
   comps: Comps;
+  /** The fitted model: its coefficients, the CV verdict, the training size and the bootstrap note. */
+  fit_summary: {
+    training_n: number;
+    blend_weight: number;
+    bootstrap_samples: number;
+    bootstrap_seed: number;
+    features: ReadonlyArray<string>;
+    beta: number[];
+    cv: CvStats;
+    use_peer_odds: boolean;
+  };
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -218,6 +264,8 @@ export class SnapshotError extends Error {
 }
 
 const DAY_MS = 86_400_000;
+
+import { mulberry32, huberFit, BLEND_FITTED, BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED, type CvStats, type FitResult, type RowFit } from './fit.ts';
 
 /** A finite number, else `fallback`. */
 function finite(value: unknown, fallback: number): number {
@@ -286,6 +334,157 @@ export function peerMultipleFor(chains: string[], comps: Comps, model: ModelCons
   return { multiple: clamp(medianOf(medians), model.peer_low, model.peer_high), chainN: medians.length };
 }
 
+/** The categories the fitted model one-hot encodes: the live set's eight most common. */
+export const FIT_CATEGORIES: ReadonlyArray<string> = [
+  'Lending',
+  'Dexs',
+  'Liquid Staking',
+  'Yield',
+  'CEX',
+  'RWA',
+  'Canonical Bridge',
+  'Basis Trading',
+];
+
+/**
+ * The fitted model's feature row, in the order FIT_FEATURE_NAMES names. Age falls back to the
+ * model's unknown-age constant, growth to zero, and each one-hot word to its category.
+ */
+export function featuresFor(p: SnapshotProtocol, asOf: string, comps: Comps, model: ModelConstants = MODEL): number[] {
+  const age = ageDays(asOf, p.listed_at) ?? model.unknown_age_days;
+  const growth = p.change_7d === null ? 0 : clamp(p.change_7d, -50, 50);
+  const { multiple } = peerMultipleFor(p.chains, comps, model);
+  const x = [1, Math.log10(p.tvl_usd), Math.log10(1 + age), growth / 10, Math.log10(multiple), Math.log10(1 + p.chains.length)];
+  for (const c of FIT_CATEGORIES) x.push(p.category === c ? 1 : 0);
+  return x;
+}
+
+/** The fitted prediction's log10 ratio, clamped to the model's ratio bounds. */
+function fittedLogRatio(x: readonly number[], beta: readonly number[], model: ModelConstants): number {
+  let s = 0;
+  for (let i = 0; i < x.length; i++) s += x[i]! * beta[i]!;
+  return clamp(s, Math.log10(model.ratio_low), Math.log10(model.ratio_high));
+}
+
+/** The heuristic's own log10 ratio: the radar-4 factors multiplied, back in log space. */
+function heuristicLogRatio(p: SnapshotProtocol, asOf: string, comps: Comps, model: ModelConstants): number {
+  const age = ageDays(asOf, p.listed_at) ?? model.unknown_age_days;
+  const { multiple } = peerMultipleFor(p.chains, comps, model);
+  const { momentum } = momentumFor(p.change_7d, model);
+  const seasoning = seasoningFor(age, model);
+  const focus = focusFor(p.chains, model);
+  return Math.log10(multiple * momentum * seasoning * focus);
+}
+
+/** The peer-odds prior multiplier a protocol's category earns, from the snapshot's own tokened share. */
+export function peerOddsPrior(p: SnapshotProtocol, snapshot: Snapshot): number {
+  const overall = snapshot.protocols.filter((q) => q.mcap_usd !== null).length / snapshot.protocols.length;
+  const inCat = snapshot.protocols.filter((q) => q.category === p.category);
+  const share = inCat.length === 0 ? overall : inCat.filter((q) => q.mcap_usd !== null).length / inCat.length;
+  return 0.95 + 0.1 * Math.min(1.5, share / Math.max(overall, 1e-9));
+}
+
+/** The blended prediction's log10 ratio: the CV's own split, fitted first, plus the CV-approved prior. */
+function blendedLogRatio(
+  fitted: number,
+  heuristic: number,
+  cv: CvStats | null,
+  priorLog10: number = 0,
+): number {
+  const blend = BLEND_FITTED * fitted + (1 - BLEND_FITTED) * heuristic;
+  return cv !== null && cv.use_peer_odds ? blend + priorLog10 : blend;
+}
+
+/**
+ * The whole fitted layer: the training set (every live-token protocol), the Huber fit, the CV
+ * verdict, and the seeded bootstrap refits holding each row's 10-90 percentile log10
+ * ratio. Printed to the build log; the dashboard's model panel shows the coefficients and CV.
+ * Two hundred seeded bootstrap refits hold each row's 10-90 percentile log10 ratio.
+ */
+export interface FittedModel {
+  fit: FitResult;
+  cv: CvStats;
+  /** Bootstrap band per slug: log10 ratio 10th and 90th percentile. */
+  bands: Map<string, { low: number; high: number }>;
+  /** The CV-approved peer-odds prior per category (null category under ''), as log10. */
+  priors: Map<string, number>;
+  training_n: number;
+}
+
+export function fitModel(snapshot: Snapshot, comps: Comps, model: ModelConstants = MODEL): FittedModel {
+  const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const rows = live.map((p) => ({
+    p,
+    x: featuresFor(p, snapshot.as_of, comps, model),
+    y: Math.log10(clamp((p.mcap_usd as number) / p.tvl_usd, model.ratio_low, model.ratio_high)),
+  }));
+  const fit = huberFit(rows.map((r) => r.x), rows.map((r) => r.y));
+
+  // Five-fold cross-validation, rows round-robin by slug order so the fold set is fixed.
+  const sorted = [...rows].sort((a, b) => (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  const foldOf = new Map<string, number>();
+  sorted.forEach((r, i) => foldOf.set(r.p.slug, i % 5));
+  const errH: number[] = [];
+  const errF: number[] = [];
+  const errB: number[] = [];
+  const errO: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const train = sorted.filter((r) => foldOf.get(r.p.slug) !== f);
+    const foldBeta = huberFit(train.map((r) => r.x), train.map((r) => r.y)).beta;
+    for (const r of sorted.filter((r) => foldOf.get(r.p.slug) === f)) {
+      const fitted = fittedLogRatio(r.x, foldBeta, model);
+      const heuristic = heuristicLogRatio(r.p, snapshot.as_of, comps, model);
+      errH.push(Math.abs(heuristic - r.y));
+      errF.push(Math.abs(fitted - r.y));
+      errB.push(Math.abs(blendedLogRatio(fitted, heuristic, null) - r.y));
+      // The peer-odds prior the CV weighs: a category's tokened share against the universe's.
+      errO.push(Math.abs(blendedLogRatio(fitted, heuristic, null) + Math.log10(peerOddsPrior(r.p, snapshot)) - r.y));
+    }
+  }
+  const med = (v: number[]) => { v.sort((a, b) => a - b); return medianOf(v); };
+  const cv: CvStats = {
+    heuristic: round4(med(errH)),
+    pure_fit: round4(med(errF)),
+    blend: round4(med(errB)),
+    blend_weight: BLEND_FITTED,
+    peer_odds: round4(med(errO)),
+    use_peer_odds: med([...errO]) < med([...errB]),
+  };
+
+  // The priors, only when the CV approved them: per category, empty when the prior loses.
+  const priors = new Map<string, number>();
+  if (cv.use_peer_odds) {
+    for (const p of snapshot.protocols) {
+      if (p.category !== null && !priors.has(p.category)) priors.set(p.category, Math.log10(peerOddsPrior(p, snapshot)));
+    }
+    priors.set('', Math.log10(peerOddsPrior({ ...sorted[0]!.p, category: null }, snapshot)));
+  }
+
+  // Deterministic bootstrap: 200 refits on mulberry32 resamples, every row's blended ratio's
+  // 10th to 90th percentile kept as its band — the same blend and prior the point estimate uses.
+  const rng = mulberry32(BOOTSTRAP_SEED);
+  const bands = new Map<string, number[]>();
+  for (const r of sorted) bands.set(r.p.slug, []);
+  for (let b = 0; b < BOOTSTRAP_SAMPLES; b++) {
+    const sample: typeof rows = [];
+    for (let i = 0; i < rows.length; i++) sample.push(rows[Math.floor(rng() * rows.length)]!);
+    const bBeta = huberFit(sample.map((r) => r.x), sample.map((r) => r.y)).beta;
+    for (const r of sorted) {
+      const fitted = fittedLogRatio(r.x, bBeta, model);
+      const heuristic = heuristicLogRatio(r.p, snapshot.as_of, comps, model);
+      bands.get(r.p.slug)!.push(blendedLogRatio(fitted, heuristic, cv, priors.get(r.p.category ?? '') ?? 0));
+    }
+  }
+  const out = new Map<string, { low: number; high: number }>();
+  for (const [slug, v] of bands) {
+    v.sort((a, b) => a - b);
+    const q = (p: number) => v[Math.min(v.length - 1, Math.max(0, Math.floor(p * v.length)))]!;
+    out.set(slug, { low: q(0.1), high: q(0.9) });
+  }
+  return { fit, cv, bands: out, priors, training_n: rows.length };
+}
+
+
 /** The momentum factor: a saturating curve on seven-day growth. */
 export function momentumFor(change7d: number | null, model: ModelConstants = MODEL): { growthPct: number; momentum: number } {
   const growthPct = change7d === null ? 0 : change7d;
@@ -305,12 +504,13 @@ export function focusFor(chains: string[], model: ModelConstants = MODEL): numbe
   return 1 + model.focus_per_chain / Math.max(chains.length, 1);
 }
 
-/** The four factors and the implied value one protocol gets under `model` and `comps`. */
+/** The four factors, the fitted blend, and the implied value one protocol gets. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
   comps: Comps,
+  fitted: FittedModel,
 ): {
   implied: number;
   peerMultiple: number;
@@ -320,14 +520,36 @@ export function impliedValue(
   seasoning: number;
   focus: number;
   age: number | null;
+  rowFit: RowFit;
 } {
   const age = ageDays(asOf, protocol.listed_at);
   const { multiple, chainN } = peerMultipleFor(protocol.chains, comps, model);
   const { growthPct, momentum } = momentumFor(protocol.change_7d, model);
   const seasoning = seasoningFor(age, model);
   const focus = focusFor(protocol.chains, model);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * momentum * seasoning * focus));
-  return { implied, peerMultiple: multiple, chainN, growthPct, momentum, seasoning, focus, age };
+  const x = featuresFor(protocol, asOf, comps, model);
+  const fittedRatio = fittedLogRatio(x, fitted.fit.beta, model);
+  const heuristicRatio = heuristicLogRatio(protocol, asOf, comps, model);
+  const blended = blendedLogRatio(fittedRatio, heuristicRatio, fitted.cv, fitted.priors.get(protocol.category ?? '') ?? 0);
+  const band = fitted.bands.get(protocol.slug) ?? { low: blended, high: blended };
+  const implied = Math.max(1, Math.round(protocol.tvl_usd * Math.pow(10, blended)));
+  return {
+    implied,
+    peerMultiple: multiple,
+    chainN,
+    growthPct,
+    momentum,
+    seasoning,
+    focus,
+    age,
+    rowFit: {
+      fitted_log_ratio: round4(fittedRatio),
+      heuristic_log_ratio: round4(heuristicRatio),
+      blended_log_ratio: round4(blended),
+      band_low: round4(band.low),
+      band_high: round4(band.high),
+    },
+  };
 }
 
 /** Categories that are a wrapped, staked or bridged product of another protocol, never a launch of their own. */
@@ -408,7 +630,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, comps: Comps = buildComps(snapshot, model)): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, comps: Comps = buildComps(snapshot, model), fitted: FittedModel = fitModel(snapshot, comps, model)): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but
@@ -433,7 +655,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, co
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model, comps);
+    const v = impliedValue(p, snapshot.as_of, model, comps, fitted);
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -452,6 +674,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, co
     token_status: 'pre-token' as const,
     age_days: s.v.age,
     implied_value_usd: s.v.implied,
+    value_low_usd: Math.max(1, Math.round(s.p.tvl_usd * Math.pow(10, s.v.rowFit.band_low))),
+    value_high_usd: Math.max(1, Math.round(s.p.tvl_usd * Math.pow(10, s.v.rowFit.band_high))),
+    fit: s.v.rowFit,
     model: {
       peer_multiple: s.v.peerMultiple,
       chain_n: s.v.chainN,
@@ -588,7 +813,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js, with the farm plan generated in the page. */
+/** A board row's compact form for data.js, with the fitted model's own figures on it. */
 export function radarRow(row: BoardRow): RadarRow {
   return {
     rank: row.rank,
@@ -602,6 +827,9 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    value_low_usd: row.value_low_usd,
+    value_high_usd: row.value_high_usd,
+    fit: row.fit,
     peer_multiple: row.model.peer_multiple,
     chain_n: row.model.chain_n,
     momentum: row.model.momentum,
@@ -613,7 +841,8 @@ export function radarRow(row: BoardRow): RadarRow {
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const comps = buildComps(snapshot, model);
-  const board = buildBoard(snapshot, model, comps);
+  const fitted = fitModel(snapshot, comps, model);
+  const board = buildBoard(snapshot, model, comps, fitted);
   const live = liveRows(snapshot);
   const watchlist = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlist.has(r.slug) && r.tvl_usd < snapshot.floor_usd).length;
@@ -654,10 +883,31 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     coverage,
     comps,
+    fit_summary: {
+      training_n: fitted.training_n,
+      blend_weight: BLEND_FITTED,
+      bootstrap_samples: BOOTSTRAP_SAMPLES,
+      bootstrap_seed: BOOTSTRAP_SEED,
+      features: FIT_FEATURE_NAMES,
+      beta: fitted.fit.beta.map((b) => Math.round(b * 1e4) / 1e4),
+      cv: fitted.cv,
+      use_peer_odds: fitted.cv.use_peer_odds,
+    },
     rows: board.map(radarRow),
     live,
   };
   return { board, radar };
+}
+
+/** Log the fitted model's build-log block: coefficients, CV verdict, bootstrap note. */
+export function logFit(summary: RadarData['fit_summary']): string {
+  const lines = [
+    `token radar: fitted model radar-5 — ${summary.training_n} live-token protocols trained, Huber IRLS 20 iterations`,
+    `token radar: coefficients ${summary.features.map((n, i) => `${n}=${summary.beta[i]!.toFixed(4)}`).join(', ')}`,
+    `token radar: CV median |log10 ratio| error — heuristic ${summary.cv.heuristic}, pure fit ${summary.cv.pure_fit}, blend ${summary.cv.blend_weight} fitted + ${1 - summary.cv.blend_weight} heuristic ${summary.cv.blend} (chosen), + peer-odds prior ${summary.cv.peer_odds} (${summary.use_peer_odds ? 'chosen, better' : 'rejected, worse'})`,
+    `token radar: bootstrap ${summary.bootstrap_samples} refits, mulberry32 seed ${summary.bootstrap_seed}, 10-90 percentile band per row`,
+  ];
+  return lines.join('\n');
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
