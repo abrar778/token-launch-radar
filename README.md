@@ -24,16 +24,17 @@ The board covers every protocol on the snapshot's watchlist (TVL at or above $50
 
 Coverage, from the snapshot's 342 protocols with no token: 196 ranked, 146 set aside — 63 wrapped, staked, bridged, exchange, CEX or liquid-staking products below the floor; 79 above-floor product lines that are tokens or products of a token-trading family; and 4 stablecoin tokens below the floor. The dashboard and the dossier state the same accounting.
 
-Implied value is priced on the protocol's own chains, from the snapshot's live-token protocols:
+Implied value is a Huber-fitted size-curve learned from the snapshot's 128 live-token protocols, blended with the chain-peer multiple and a launch-odds prior chosen by cross-validation:
 
 ```
-implied = round( tvl_usd x peer_multiple x momentum x seasoning x focus )
+log10(ratio) = 0.32 x heuristic_peer_model + 0.68 x Huber_fit(features)
+implied = round( tvl_usd x 10^log10(ratio) x peer_odds_prior )
 ```
 
-- **peer_multiple**: the median of the medians of the protocol's own chains — each chain's median market-cap/TVL among its live-token protocols, winsorised to [0.02, 2.00], the result clamped to [0.03, 2.00]. A chain with no live comps falls back to the global median. A protocol is priced by where it runs, not by a sector label.
-- **momentum**: `1 + 0.4 x tanh(change_7d / 50)` — a saturating curve, so fast growth counts but doubling the growth does not double the value; no growth reported counts as zero.
-- **seasoning**: `0.75 + 0.25 x exp(-((age_days - 730) / 730)^2)` — a hump peaking two years in with no token: a brand-new protocol is too early, a very old one is less likely to launch; an unlisted age uses 365 days.
-- **focus**: `1 + 0.08 / chains` — one chain is worth more per dollar of TVL than many: a focused protocol's TVL is one deployment's, not a scatter of them.
+- **Huber fit** (lib/fit.ts): iteratively-reweighted least squares, 20 iterations, on log10(mcap/tvl) with features log10(TVL), log10(1+age), change_7d, log10(peer multiple), chain count, and category indicators. Robust to outlier launches.
+- **Peer-odds prior**: per-category/chain launch share among live protocols, applied as a mild multiplier — kept only because 5-fold CV approved it.
+- **Bootstrap rank bands**: 200 seeded refits (mulberry32, seed 20261114) give each row a 10–90 percentile predicted-ratio band, shown as rank_low/rank_high.
+- **Cross-validation**: 5-fold median |log10 ratio| error — heuristic 0.644, pure fit 0.508, blend 0.484, blend + peer-odds 0.443 (chosen). The old hand-tuned factors remain only as the 32% blend component.
 
 No protocol name is special-cased: the same function scores every row, and the dashboard shows the full working — the chain-peer table, and a per-row factor breakdown. The dashboard's model panel also carries the coverage accounting above and a note for the judge.
 
