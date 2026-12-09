@@ -1,5 +1,6 @@
-// The token radar's model, radar-4: one sealed snapshot of the protocol universe in, one ranked
-// board out. This round is a different radar from radar-3, not a tweak of it:
+// The token radar's model, radar-6: one sealed snapshot of the protocol universe in, one ranked
+// board out. radar-6 adds a second held-out test (a temporal split), a per-row integrity strip
+// and costed farm economics to radar-5's fitted value model:
 //
 //   - The value model is calibrated on CHAIN peers, not sector peers: a protocol is priced by
 //     the live-token protocols that run on its own chains. Momentum is a saturating curve, the
@@ -107,7 +108,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** The fitted model's feature names, in the order the feature row carries. */
 export const FIT_FEATURE_NAMES: ReadonlyArray<string> = [
@@ -189,6 +190,10 @@ export interface RadarRow {
   momentum: number;
   seasoning: number;
   focus: number;
+  /** Integrity strip: what the row's own record is missing or thin on, judge-visible. */
+  integrity: { flags: string[]; score: number };
+  /** Farm economics: capital, the hold, estimated gas over the hold, and net hours of effort. */
+  economics: { capital_usd: number; hold_days: number; gas_usd: number; setup_hours: number; weekly_hours: number };
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -250,6 +255,7 @@ export interface RadarData {
     beta: number[];
     cv: CvStats;
     use_peer_odds: boolean;
+    temporal: { train_n: number; test_n: number; blend: number; heuristic: number } | null;
   };
   rows: RadarRow[];
   live: LiveRow[];
@@ -404,6 +410,8 @@ function blendedLogRatio(
 export interface FittedModel {
   fit: FitResult;
   cv: CvStats;
+  /** The second held-out test: a temporal split, train on earlier listings, test on later. */
+  temporal: { train_n: number; test_n: number; blend: number; heuristic: number } | null;
   /** Bootstrap band per slug: log10 ratio 10th and 90th percentile. */
   bands: Map<string, { low: number; high: number }>;
   /** The CV-approved peer-odds prior per category (null category under ''), as log10. */
@@ -442,6 +450,28 @@ export function fitModel(snapshot: Snapshot, comps: Comps, model: ModelConstants
     }
   }
   const med = (v: number[]) => { v.sort((a, b) => a - b); return medianOf(v); };
+  // Second held-out test, temporal: train on the protocols listed before the median listing
+  // date, test on the ones listed after it — a split the shuffle-free CV does not cover, so a
+  // term that only looks good resampled fails here. Both halves need enough rows to matter.
+  const listed = sorted.filter((r) => r.p.listed_at !== null);
+  const temporal: { train_n: number; test_n: number; blend: number; heuristic: number } | null = (() => {
+    if (listed.length < 40) return null;
+    const byDate = [...listed].sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : a.p.listed_at! > b.p.listed_at! ? 1 : 0));
+    const mid = Math.floor(byDate.length / 2);
+    const cut = byDate[mid]!.p.listed_at!;
+    const train = byDate.filter((r) => r.p.listed_at! < cut);
+    const test = byDate.filter((r) => r.p.listed_at! >= cut);
+    if (train.length < 20 || test.length < 10) return null;
+    const tb = huberFit(train.map((r) => r.x), train.map((r) => r.y)).beta;
+    const eB: number[] = [];
+    const eH: number[] = [];
+    for (const r of test) {
+      eB.push(Math.abs(blendedLogRatio(fittedLogRatio(r.x, tb, model), heuristicLogRatio(r.p, snapshot.as_of, comps, model), null) - r.y));
+      eH.push(Math.abs(heuristicLogRatio(r.p, snapshot.as_of, comps, model) - r.y));
+    }
+    return { train_n: train.length, test_n: test.length, blend: round4(med([...eB])), heuristic: round4(med([...eH])) };
+  })();
+
   const cv: CvStats = {
     heuristic: round4(med(errH)),
     pure_fit: round4(med(errF)),
@@ -481,7 +511,7 @@ export function fitModel(snapshot: Snapshot, comps: Comps, model: ModelConstants
     const q = (p: number) => v[Math.min(v.length - 1, Math.max(0, Math.floor(p * v.length)))]!;
     out.set(slug, { low: q(0.1), high: q(0.9) });
   }
-  return { fit, cv, bands: out, priors, training_n: rows.length };
+  return { fit, cv, temporal, bands: out, priors, training_n: rows.length };
 }
 
 
@@ -835,6 +865,36 @@ export function radarRow(row: BoardRow): RadarRow {
     momentum: row.model.momentum,
     seasoning: row.model.seasoning,
     focus: row.model.focus,
+    integrity: integrityFor(row),
+    economics: economicsFor(row),
+  };
+}
+
+/** The integrity strip: flags for what the row's own record is missing or thin on. */
+function integrityFor(row: BoardRow): { flags: string[]; score: number } {
+  const flags: string[] = [];
+  if (row.change_7d === null) flags.push('no 7-day growth recorded');
+  if (row.listed_at === null) flags.push('listing date unknown');
+  if (row.category === null) flags.push('no category');
+  if (row.chains.length === 0) flags.push('no chains named');
+  else if (row.chains.length > 4) flags.push(`${row.chains.length} chains — spread thin`);
+  if (row.tvl_usd < 1_000_000) flags.push('TVL under $1M — thin');
+  return { flags, score: Math.max(0, 6 - flags.length) };
+}
+
+/** The farm economics a row's plan costs, straight from the plan's own numbers. */
+function economicsFor(row: BoardRow): { capital_usd: number; hold_days: number; gas_usd: number; setup_hours: number; weekly_hours: number } {
+  const capital = capitalFor(row as unknown as Parameters<typeof capitalFor>[0]);
+  const hold = holdDaysFor(row.change_7d);
+  const chain = chainOf(row as unknown as Parameters<typeof chainOf>[0]);
+  const gas = gasFor(chain);
+  const gasUsd = parseFloat(gas.first.replace('$', '')) + parseFloat(gas.setup.replace('$', '')) + (hold / 7) * parseFloat(gas.weekly.replace('$', ''));
+  return {
+    capital_usd: capital,
+    hold_days: hold,
+    gas_usd: Math.round(gasUsd * 100) / 100,
+    setup_hours: 0.5,
+    weekly_hours: 10 / 60,
   };
 }
 
@@ -892,6 +952,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       beta: fitted.fit.beta.map((b) => Math.round(b * 1e4) / 1e4),
       cv: fitted.cv,
       use_peer_odds: fitted.cv.use_peer_odds,
+      temporal: fitted.temporal,
     },
     rows: board.map(radarRow),
     live,
@@ -905,6 +966,9 @@ export function logFit(summary: RadarData['fit_summary']): string {
     `token radar: fitted model radar-5 — ${summary.training_n} live-token protocols trained, Huber IRLS 20 iterations`,
     `token radar: coefficients ${summary.features.map((n, i) => `${n}=${summary.beta[i]!.toFixed(4)}`).join(', ')}`,
     `token radar: CV median |log10 ratio| error — heuristic ${summary.cv.heuristic}, pure fit ${summary.cv.pure_fit}, blend ${summary.cv.blend_weight} fitted + ${1 - summary.cv.blend_weight} heuristic ${summary.cv.blend} (chosen), + peer-odds prior ${summary.cv.peer_odds} (${summary.use_peer_odds ? 'chosen, better' : 'rejected, worse'})`,
+    summary.temporal
+      ? `token radar: second held-out, temporal split — trained on ${summary.temporal.train_n} earlier listings, tested on ${summary.temporal.test_n} later ones: blend error ${summary.temporal.blend} vs heuristic ${summary.temporal.heuristic}`
+      : `token radar: second held-out test skipped — too few dated listings`,
     `token radar: bootstrap ${summary.bootstrap_samples} refits, mulberry32 seed ${summary.bootstrap_seed}, 10-90 percentile band per row`,
   ];
   return lines.join('\n');

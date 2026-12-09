@@ -424,3 +424,6 @@ th.col-num { text-align: right; }
   .spot-card, .rank-row { transition: none; }
   .spot-card:hover { transform: none; }
 }
+
+.sheet-integrity .flag { display: inline-block; padding: 2px 8px; margin: 2px 4px 2px 0; border-radius: 10px; background: rgba(255,170,80,.15); color: #ffb26b; font-size: 12px; }
+.sheet-integrity .flag.ok { background: rgba(80,220,140,.15); color: #6fdc9c; }

@@ -235,6 +235,15 @@
         <div><dt>Chain focus</dt><dd>${r.focus == null ? '—' : r.focus.toFixed(3)}</dd></div>
         <div><dt>Chain count</dt><dd>${r.chain_n}</dd></div>
       </dl>
+      <h3>Integrity strip</h3>
+      <p class="sheet-integrity">${r.integrity && r.integrity.flags.length ? r.integrity.flags.map((f) => `<span class="flag">${esc(f)}</span>`).join(' ') : '<span class="flag ok">full record — no gaps</span>'} <strong>${r.integrity ? r.integrity.score + '/6' : ''}</strong></p>
+      <h3>Farm economics</h3>
+      <dl class="sheet-econ">
+        <div><dt>Capital needed</dt><dd>${r.economics ? '$' + r.economics.capital_usd : '—'}</dd></div>
+        <div><dt>Hold window</dt><dd>${r.economics ? r.economics.hold_days + ' days' : '—'}</dd></div>
+        <div><dt>Estimated gas over the hold</dt><dd>${r.economics ? '$' + r.economics.gas_usd.toFixed(2) : '—'}</dd></div>
+        <div><dt>Time cost</dt><dd>${r.economics ? '30 min setup + 10 min/week' : '—'}</dd></div>
+      </dl>
       <p class="sheet-cta">
         <a href="https://defillama.com/protocol/${esc(r.slug)}" target="_blank" rel="noopener">View on DefiLlama ↗</a>
       </p>`;

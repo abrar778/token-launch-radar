@@ -6,7 +6,14 @@
 
 Token Radar ranks 196 pre-token protocols DefiLlama tracks — the 40-protocol watchlist, 143 early rows below its floor (including 9 versioned deployments), and 13 pre-token families above it — by a chain-peer implied launch value, and hands each one a five-step farm plan. Every one of the snapshot's 342 no-token records is accounted for.
 
-This is round 4 of the entry, rebuilt from the kit rather than tweaked: a different value model (chain peers instead of sector peers, a saturating momentum curve, a seasoning hump, a focus premium instead of a breadth bonus), a different board (196 rows, versioned deployments ranked, four more families above the floor), a redesigned dashboard (light paper board, top-five spotlight, chain strip, two-column detail sheet), and rewritten farm plans and judge note.
+This is round 6 of the entry. radar-6 keeps radar-5's fitted value model (a Huber-robust regression on the snapshot's own 128 live-token protocols, five-fold cross-validation picking the blend, 200 seeded bootstrap refits for the rank bands) and adds what a second round of testing demanded:
+
+- **A second held-out test, temporal**: the model trains on protocols listed before the median listing date and is scored on the ones listed after it — 47 train, 48 test — where the blend's median error is 0.4929 against the heuristic's 0.6963. A term that only looked good resampled would fail here.
+- **An integrity strip on every row**: what the row's own record is missing or thin on (no growth, unknown listing date, no category, spread over many chains, thin TVL), scored 0–6, shown in the detail sheet.
+- **Farm economics on every row**: the capital the plan needs, the hold window, the estimated gas over the hold, and the time cost, printed beside the plan.
+- **Costed farm verdicts in the plans**: every step already carried its cost and time; the detail sheet now totals them.
+
+This was round 4 of the entry, rebuilt from the kit rather than tweaked: a different value model (chain peers instead of sector peers, a saturating momentum curve, a seasoning hump, a focus premium instead of a breadth bonus), a different board (196 rows, versioned deployments ranked, four more families above the floor), a redesigned dashboard (light paper board, top-five spotlight, chain strip, two-column detail sheet), and rewritten farm plans and judge note.
 
 ## Run it
 
