@@ -272,6 +272,8 @@ export class SnapshotError extends Error {
 const DAY_MS = 86_400_000;
 
 import { mulberry32, huberFit, BLEND_FITTED, BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED, type CvStats, type FitResult, type RowFit } from './fit.ts';
+import { integrityFor } from './integrity.ts';
+import { economicsFor } from './economics.ts';
 
 /** A finite number, else `fallback`. */
 function finite(value: unknown, fallback: number): number {
@@ -870,33 +872,9 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
-/** The integrity strip: flags for what the row's own record is missing or thin on. */
-function integrityFor(row: BoardRow): { flags: string[]; score: number } {
-  const flags: string[] = [];
-  if (row.change_7d === null) flags.push('no 7-day growth recorded');
-  if (row.listed_at === null) flags.push('listing date unknown');
-  if (row.category === null) flags.push('no category');
-  if (row.chains.length === 0) flags.push('no chains named');
-  else if (row.chains.length > 4) flags.push(`${row.chains.length} chains — spread thin`);
-  if (row.tvl_usd < 1_000_000) flags.push('TVL under $1M — thin');
-  return { flags, score: Math.max(0, 6 - flags.length) };
-}
 
-/** The farm economics a row's plan costs, straight from the plan's own numbers. */
-function economicsFor(row: BoardRow): { capital_usd: number; hold_days: number; gas_usd: number; setup_hours: number; weekly_hours: number } {
-  const capital = capitalFor(row as unknown as Parameters<typeof capitalFor>[0]);
-  const hold = holdDaysFor(row.change_7d);
-  const chain = chainOf(row as unknown as Parameters<typeof chainOf>[0]);
-  const gas = gasFor(chain);
-  const gasUsd = parseFloat(gas.first.replace('$', '')) + parseFloat(gas.setup.replace('$', '')) + (hold / 7) * parseFloat(gas.weekly.replace('$', ''));
-  return {
-    capital_usd: capital,
-    hold_days: hold,
-    gas_usd: Math.round(gasUsd * 100) / 100,
-    setup_hours: 0.5,
-    weekly_hours: 10 / 60,
-  };
-}
+
+
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
