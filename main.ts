@@ -26,6 +26,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, logFit, parseSnapshot } from './lib/model.ts';
 import { judgeNote } from './lib/judge-notes.ts';
+import { coverageLog, coverageTable } from './lib/coverage.ts';
 import { integritySummary } from './lib/integrity.ts';
 import { economicsSummary } from './lib/economics.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
@@ -62,6 +63,7 @@ const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) fail(`the model wrote a board the gate refuses: ${issue}`);
+process.stdout.write(`${coverageLog(coverageTable(snapshot, new Set(board.map((row) => row.slug))))}\n`);
 process.stdout.write(`${logFit(radar.fit_summary)}\n`);
 for (const para of judgeNote({
   as_of: snapshot.as_of,
