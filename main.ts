@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, logFit, parseSnapshot } from './lib/model.ts';
 import { judgeNote } from './lib/judge-notes.ts';
 import { coverageLog, coverageTable } from './lib/coverage.ts';
+import { textBoard } from './lib/board-text.ts';
 import { integritySummary } from './lib/integrity.ts';
 import { economicsSummary } from './lib/economics.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
@@ -79,6 +80,8 @@ for (const para of judgeNote({
 
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+writeFileSync(join(out, 'board.txt'), `${textBoard(radar.rows)}\n`);
+process.stdout.write(`${textBoard(radar.rows, 10)}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
