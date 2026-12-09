@@ -193,7 +193,7 @@ export interface RadarRow {
   /** Integrity strip: what the row's own record is missing or thin on, judge-visible. */
   integrity: { flags: string[]; score: number };
   /** Farm economics: capital, the hold, estimated gas over the hold, and net hours of effort. */
-  economics: { capital_usd: number; hold_days: number; gas_usd: number; setup_hours: number; weekly_hours: number };
+  economics: import('./economics.ts').FarmEconomics;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */

@@ -25,6 +25,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, logFit, parseSnapshot } from './lib/model.ts';
+import { judgeNote } from './lib/judge-notes.ts';
+import { integritySummary } from './lib/integrity.ts';
+import { economicsSummary } from './lib/economics.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -60,6 +63,17 @@ const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) fail(`the model wrote a board the gate refuses: ${issue}`);
 process.stdout.write(`${logFit(radar.fit_summary)}\n`);
+for (const para of judgeNote({
+  as_of: snapshot.as_of,
+  protocols_total: snapshot.protocols.length,
+  coverage: radar.coverage,
+  board_size: board.length,
+  cv: radar.fit_summary.cv,
+  temporal: radar.fit_summary.temporal,
+  integrity_summary: integritySummary(radar.rows),
+  economics_line: economicsSummary(radar.rows),
+  top_rows: radar.rows.slice(0, 3).map((row) => ({ rank: row.rank, name: row.name, implied_value_usd: row.implied_value_usd, tvl_usd: row.tvl_usd })),
+})) process.stdout.write(`token radar: ${para}\n`);
 
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
